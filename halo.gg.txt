@@ -1,0 +1,1164 @@
+local Config = {
+	Binds = {
+		Camera = { Key = "Q", Mode = "hold" },
+		Trigger = { Key = "T", Mode = "toggle" },
+		Speed = { Key = "V", Mode = "toggle" },
+		Orbit = { Key = "B", Mode = "toggle" },
+		AirJump = { Key = "N", Mode = "toggle" },
+		Esp = { Key = "F2", Mode = "toggle", On = false },
+		Unload = { Key = "End" },
+	},
+	Hud = {
+		X = 0.5, BottomOffset = 110, TextSize = 14, -- pixels from the screen bottom; raise it to move the text up
+		Color = "#FFFFFF", ValueColor = "#8FA6C4", OnColor = "#3CFF5A",
+		-- {silent} {camera} {trigger} {speed} {esp} {target} are replaced live
+		Lines = {
+			"camera aimbot = {camera}",
+			"trigger bot = {trigger}",
+			"orbit = {orbit}",
+			"air jump = {airjump}",
+			"target = {target}",
+			"@growoldtogether to tap like me",
+		},
+		-- put the PNG in ur exc's workspace folder and write its file name, "" = no image
+		Image = "halo.png", ImageWidth = 200, ImageHeight = 200, ImageX = 0, ImageY = -190, -- offset from the bottom of the text
+	},
+	Aim = { Fov = 55, Part = "UpperTorso", WallCheck = true, MinHealth = 1 }, -- Part: "Head", "UpperTorso", "HumanoidRootPart"
+	Silent = { Prediction = 0 },
+	-- smoothness in seconds (0 = snap); prediction is uncalibrated
+	-- Sticky: lock one player per activation and never switch; when they die, stop until you press the key again
+	Camera = { Smoothness = 0.08, Prediction = 0.11, PredictionSmoothing = 0.12, Sticky = true },
+	Trigger = { Delay = 0.18 },
+	Speed = { Extra = 0 },
+	AirJump = { Count = 3, Power = 50 }, -- extra jumps before landing, upward speed of each
+	-- Radius and Height in studs, TurnsPerSecond = laps around the target, Smoothness 0 = camera snaps
+	Orbit = { Radius = 15, Height = 2, TurnsPerSecond = 1.5, Smoothness = 0 },
+	Esp = {
+		Box = false, Name = true, Gun = true, Distance = false, HealthBar = true, MaxDistance = 1000, TextSize = 11,
+		BarSide = "Left", BarWidth = 3, -- "Left", "Right", "Bottom"
+		BoxColor = Color3.fromRGB(255, 255, 255), GunColor = Color3.fromRGB(255, 60, 60),
+		FullHealth = Color3.fromRGB(60, 255, 90), LowHealth = Color3.fromRGB(255, 60, 60),
+	},
+}
+
+
+local Players, UIS = game:GetService("Players"), game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local LP = Players.LocalPlayer
+local Mouse = LP:GetMouse()
+local env = (getgenv and getgenv()) or shared
+if env.dhUnload then
+	pcall(env.dhUnload)
+end
+
+local conns = {}
+local function make(class, parent, props)
+	local o = Instance.new(class)
+	if o:IsA("GuiObject") then
+		o.BorderSizePixel = 0
+		o.BackgroundTransparency = 1
+	end
+	for k, v in props do
+		o[k] = v
+	end
+	o.Parent = parent
+	return o
+end
+local gui = make(
+	"ScreenGui",
+	(gethui and gethui()) or LP:WaitForChild("PlayerGui"),
+	{ Name = "dh", IgnoreGuiInset = true, ResetOnSpawn = false }
+)
+
+-- input
+local VK = { XButton1 = 0x05, XButton2 = 0x06 }
+local side, inputRoots = {}, {}
+for name, enumName in { XButton1 = "MouseBackButton", XButton2 = "MouseForwardButton" } do
+	local root
+	local good, err = pcall(function()
+		root = Instance.new("InputContext")
+		local action = make("InputAction", root, {})
+		make("InputBinding", action, { KeyCode = Enum.KeyCode[enumName] })
+		root.Parent = LP:WaitForChild("PlayerGui")
+		side[name] = action
+	end)
+	if good then
+		table.insert(inputRoots, root)
+	else
+		if root then
+			root:Destroy()
+		end
+		warn("[dh] " .. name .. " input action failed: " .. tostring(err))
+	end
+	print(
+		"[dh] "
+			.. name
+			.. ": input action "
+			.. (good and "yes" or "no")
+			.. ", iskeypressed "
+			.. (iskeypressed and "yes" or "no")
+	)
+end
+local BUTTONS = {
+	MB1 = Enum.UserInputType.MouseButton1,
+	MB2 = Enum.UserInputType.MouseButton2,
+	MB3 = Enum.UserInputType.MouseButton3,
+}
+local function down(key)
+	if UIS:GetFocusedTextBox() then
+		return false
+	end
+	if BUTTONS[key] then
+		return UIS:IsMouseButtonPressed(BUTTONS[key])
+	end
+	if VK[key] then
+		return (side[key] ~= nil and side[key]:GetState() == true)
+			or (iskeypressed ~= nil and iskeypressed(VK[key]) == true)
+	end
+	local good, code = pcall(function()
+		return Enum.KeyCode[key]
+	end)
+	return good and UIS:IsKeyDown(code)
+end
+local active, was = {}, {}
+for name, b in Config.Binds do
+	active[name] = b.On == true
+end
+local function updateBinds()
+	for name, b in Config.Binds do
+		local now = down(b.Key)
+		if b.Mode == "hold" then
+			active[name] = now
+		elseif now and not was[name] then
+			active[name] = not active[name]
+		end
+		was[name] = now
+	end
+end
+
+-- targeting
+local function alive(plr)
+	local c = plr.Character
+	local hum = c and c:FindFirstChildOfClass("Humanoid")
+	local root = c and c:FindFirstChild("HumanoidRootPart")
+	if hum and root and hum.Health > 0 then
+		return c, hum, root
+	end
+	return nil
+end
+local function cast(from, to, ignore)
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	rp.FilterDescendantsInstances = ignore
+	return workspace:Raycast(from, to, rp)
+end
+local function usable(part, ignoreWall)
+	local c = part and part.Parent
+	local plr = c and Players:GetPlayerFromCharacter(c)
+	if not plr then
+		return nil
+	end
+	local _, hum = alive(plr)
+	if not hum or hum.Health < Config.Aim.MinHealth then
+		return nil
+	end
+	local from = workspace.CurrentCamera.CFrame.Position
+	if not ignoreWall and Config.Aim.WallCheck and cast(from, part.Position - from, { LP.Character, c }) then
+		return nil
+	end
+	return plr
+end
+local function findPart()
+	local cam, mouse = workspace.CurrentCamera, UIS:GetMouseLocation()
+	local best, bestD = nil, Config.Aim.Fov
+	for _, plr in Players:GetPlayers() do
+		local part = plr ~= LP and plr.Character and plr.Character:FindFirstChild(Config.Aim.Part)
+		if not part then
+			continue
+		end
+		local p, onScreen = cam:WorldToViewportPoint(part.Position)
+		local d = (Vector2.new(p.X, p.Y) - mouse).Magnitude
+		if onScreen and d < bestD and usable(part) then
+			best, bestD = part, d
+		end
+	end
+	return best
+end
+local function predicted(part, t)
+	return part.Position + part.AssemblyLinearVelocity * t
+end
+
+-- silent aim (needs hooking)
+env.dhAim = nil
+local hookError
+if not env.dhHooked then
+	if not (hookmetamethod and checkcaller) then
+		hookError = "hookmetamethod/checkcaller missing"
+	else
+		local good, err = pcall(function()
+			local old
+			local function hook(self, key)
+				local a = env.dhAim
+				if a and not checkcaller() and self == Mouse and a.part.Parent then
+					if key == "Hit" then
+						return CFrame.new(a.point)
+					end
+					if key == "Target" then
+						return a.part
+					end
+				end
+				return old(self, key)
+			end
+			old = hookmetamethod(game, "__index", newcclosure and newcclosure(hook) or hook)
+			assert(type(old) == "function", "no original returned")
+		end)
+		env.dhHooked = good
+		if not good then
+			hookError = tostring(err)
+		end
+	end
+end
+if hookError then
+	warn("[dh] silent aim unavailable: " .. hookError)
+end
+
+-- camera aim
+local locked
+local orbit -- { plr, char, angle } while orbiting
+local lockDone = false -- sticky target died: stay off until the key is pressed again
+local leadPart, leadVelocity
+local STEP = "dhCamera"
+RunService:BindToRenderStep(STEP, Enum.RenderPriority.Camera.Value + 1, function(dt)
+	local aim
+	if orbit then
+		aim = orbit.char:FindFirstChild(Config.Aim.Part)
+	else
+		if not active.Camera then
+			locked, lockDone = nil, false
+			return
+		end
+		if lockDone then
+			return
+		end
+		if not Config.Camera.Sticky then
+			locked = findPart()
+		elseif not locked then
+			locked = findPart()
+		elseif not usable(locked, true) then -- died, respawned, left or below MinHealth
+			locked, lockDone = nil, true
+			if Config.Binds.Camera.Mode == "toggle" then
+				active.Camera, lockDone = false, false
+			end
+			return
+		end
+		if locked and usable(locked) then
+			aim = locked
+		end -- waits while they are behind a wall
+	end
+	if not aim then
+		return
+	end
+	local cam, mouse = workspace.CurrentCamera, UIS:GetMouseLocation()
+	local cf = cam.CFrame
+	-- turn so the target ends up under the cursor (screen centre when shift-locked)
+	local from = cam:ViewportPointToRay(mouse.X, mouse.Y).Direction.Unit
+	-- ease the velocity so a sudden strafe change does not yank the aim
+	local velocity = aim.AssemblyLinearVelocity
+	if aim ~= leadPart then
+		leadPart, leadVelocity = aim, velocity
+	else
+		local ease = Config.Camera.PredictionSmoothing
+		leadVelocity = leadVelocity:Lerp(velocity, ease > 0 and 1 - math.exp(-dt / ease) or 1)
+	end
+	local to = (aim.Position + leadVelocity * Config.Camera.Prediction - cf.Position).Unit
+	local axis = from:Cross(to)
+	if axis.Magnitude < 1e-5 then
+		return
+	end
+	local s = orbit and Config.Orbit.Smoothness or Config.Camera.Smoothness
+	local alpha = s > 0 and 1 - math.exp(-dt / s) or 1
+	local turn = CFrame.fromAxisAngle(axis.Unit, math.acos(math.clamp(from:Dot(to), -1, 1)) * alpha)
+	cam.CFrame = CFrame.lookAt(cf.Position, cf.Position + turn:VectorToWorldSpace(cf.LookVector))
+end)
+
+-- ESP
+local E = Config.Esp
+local esp = {}
+local function text(p, color)
+	return make(
+		"TextLabel",
+		p,
+		{
+			Font = Enum.Font.SourceSansBold,
+			TextSize = E.TextSize,
+			TextColor3 = color,
+			TextStrokeTransparency = 0,
+			Size = UDim2.fromOffset(200, 16),
+			AnchorPoint = Vector2.new(0.5, 0),
+		}
+	)
+end
+local function newEsp()
+	local root = make("Folder", gui, {})
+	local box = make("Frame", root, {})
+	make("UIStroke", box, { Color = E.BoxColor, Thickness = 1.5 })
+	local back = make("Frame", root, { BackgroundTransparency = 0, BackgroundColor3 = Color3.new() })
+	return {
+		root = root,
+		box = box,
+		back = back,
+		fill = make("Frame", back, { BackgroundTransparency = 0 }),
+		name = text(root, Color3.new(1, 1, 1)),
+		gun = text(root, E.GunColor),
+	}
+end
+local function drawEsp(plr, e)
+	local c, hum, root = alive(plr)
+	local cam = workspace.CurrentCamera
+	local mid, onScreen, dist
+	if c then
+		mid, onScreen = cam:WorldToViewportPoint(root.Position)
+		dist = (root.Position - cam.CFrame.Position).Magnitude
+	end
+	local show = active.Esp and c ~= nil and onScreen and dist <= E.MaxDistance
+	for _, o in { e.box, e.back, e.name, e.gun } do
+		o.Visible = show
+	end
+	if not show then
+		return
+	end
+	local top = cam:WorldToViewportPoint(root.Position + Vector3.new(0, 3, 0))
+	local bottom = cam:WorldToViewportPoint(root.Position - Vector3.new(0, 3.2, 0))
+	local h = math.abs(bottom.Y - top.Y)
+	local w, y = h * 0.55, top.Y
+	local x = mid.X - w / 2
+	e.box.Visible, e.box.Position, e.box.Size = E.Box, UDim2.fromOffset(x, y), UDim2.fromOffset(w, h)
+	local r = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+	local bw = E.BarWidth
+	e.back.Visible = E.HealthBar
+	if E.BarSide == "Bottom" then
+		e.back.Position, e.back.Size = UDim2.fromOffset(x, y + h + 3), UDim2.fromOffset(w, bw)
+		e.fill.Position, e.fill.Size = UDim2.new(), UDim2.fromScale(r, 1)
+	else
+		e.back.Position = UDim2.fromOffset(E.BarSide == "Left" and x - bw - 4 or x + w + 4, y)
+		e.back.Size = UDim2.fromOffset(bw, h)
+		e.fill.Position, e.fill.Size = UDim2.fromScale(0, 1 - r), UDim2.fromScale(1, r)
+	end
+	e.fill.BackgroundColor3 = E.LowHealth:Lerp(E.FullHealth, r)
+	e.name.Visible = E.Name or E.Distance
+	e.name.Text = (E.Name and plr.DisplayName or "") .. (E.Distance and string.format(" [%d]", dist) or "")
+	e.name.Position = UDim2.fromOffset(mid.X, y - 16)
+	local tool = c:FindFirstChildOfClass("Tool")
+	e.gun.Visible = E.Gun and tool ~= nil
+	if tool then
+		e.gun.Text = string.sub(tool.Name, 1, 1) == "[" and tool.Name or "[" .. tool.Name .. "]"
+	end
+	e.gun.Position = UDim2.fromOffset(mid.X, y + h + (E.BarSide == "Bottom" and bw + 4 or 1))
+end
+table.insert(
+	conns,
+	Players.PlayerRemoving:Connect(function(p)
+		if esp[p] then
+			esp[p].root:Destroy()
+			esp[p] = nil
+		end
+	end)
+)
+
+-- HUD
+local H = Config.Hud
+local hud = make(
+	"TextLabel",
+	gui,
+	{
+		Position = UDim2.new(H.X, 0, 1, -H.BottomOffset),
+		AnchorPoint = Vector2.new(0.5, 1),
+		Size = UDim2.fromOffset(500, 200),
+		Font = Enum.Font.SourceSansBold,
+		TextSize = H.TextSize,
+		RichText = true,
+		TextStrokeTransparency = 0,
+		ZIndex = 2,
+		TextColor3 = Color3.fromHex(H.Color),
+		TextYAlignment = Enum.TextYAlignment.Bottom,
+	}
+)
+if H.Image ~= "" then
+	local good, asset = pcall(function()
+		return getcustomasset(H.Image)
+	end)
+	if good then
+		make(
+			"ImageLabel",
+			gui,
+			{
+				Image = asset,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Size = UDim2.fromOffset(H.ImageWidth, H.ImageHeight),
+				Position = UDim2.new(H.X, H.ImageX, 1, H.ImageY - H.BottomOffset),
+				ScaleType = Enum.ScaleType.Fit,
+			}
+		)
+	else
+		warn("[dh] could not load " .. H.Image .. ": " .. tostring(asset))
+	end
+end
+local function escape(s)
+	return (string.gsub(s, "[<>&]", { ["<"] = "&lt;", [">"] = "&gt;", ["&"] = "&amp;" }))
+end
+local function drawHud(targetName)
+	local values = { target = targetName }
+	for _, n in { "silent", "camera", "trigger", "orbit", "airjump", "speed", "esp" } do
+		local bind = n == "airjump" and "AirJump" or string.upper(string.sub(n, 1, 1)) .. string.sub(n, 2)
+		values[n] = tostring(active[bind] == true)
+	end
+	if not env.dhHooked then
+		values.silent = "WIP"
+	end
+	local lines = {}
+	for i, line in H.Lines do
+		local on = false -- a line turns green when a feature on it is enabled
+		for k in string.gmatch(line, "{(%w+)}") do
+			if values[k] == "true" and k ~= "target" then
+				on = true
+			end
+		end
+		local out = string.gsub(line, "{(%w+)}", function(k)
+			if not values[k] then
+				return nil
+			end
+			if on then
+				return escape(values[k])
+			end
+			return '<font color="' .. H.ValueColor .. '">' .. escape(values[k]) .. "</font>"
+		end)
+		lines[i] = on and '<font color="' .. H.OnColor .. '">' .. out .. "</font>" or out
+	end
+	hud.Text = table.concat(lines, "\n")
+end
+
+-- orbit
+local function stopOrbit()
+	if orbit then
+		local _, hum = alive(LP)
+		if hum then
+			hum.AutoRotate = true
+		end
+	end
+	orbit, active.Orbit = nil, false
+end
+local function stepOrbit(dt)
+	if not active.Orbit then
+		if orbit then
+			stopOrbit()
+		end
+		return
+	end
+	local _, myHum, myRoot = alive(LP)
+	if not myRoot then
+		stopOrbit()
+		return
+	end
+	if not orbit then -- just pressed: take the camlocked player, else the one nearest the cursor
+		local part = (locked and usable(locked, true)) and locked or findPart()
+		local plr = part and Players:GetPlayerFromCharacter(part.Parent)
+		if not plr then
+			stopOrbit()
+			return
+		end
+		orbit = { plr = plr, char = part.Parent, angle = 0 }
+	end
+	local c = orbit.char
+	local hum = c:FindFirstChildOfClass("Humanoid")
+	-- ends on death, respawn or leaving
+	if orbit.plr.Parent ~= Players or orbit.plr.Character ~= c or not hum or hum.Health <= 0 then
+		stopOrbit()
+		return
+	end
+	local root = c:FindFirstChild("HumanoidRootPart")
+	if not root then
+		return
+	end
+	local o = Config.Orbit
+	orbit.angle += dt * o.TurnsPerSecond * 2 * math.pi
+	local pos = root.Position
+		+ Vector3.new(math.cos(orbit.angle) * o.Radius, o.Height, math.sin(orbit.angle) * o.Radius)
+	myHum.AutoRotate = false
+	myRoot.CFrame = CFrame.lookAt(pos, Vector3.new(root.Position.X, pos.Y, root.Position.Z))
+	myRoot.AssemblyLinearVelocity = Vector3.zero
+end
+
+-- air jump
+local jumpsUsed, spaceWasDown = 0, false
+local function stepAirJump()
+	local spaceDown = down("Space")
+	local pressed = spaceDown and not spaceWasDown
+	spaceWasDown = spaceDown
+
+	local _, hum, root = alive(LP)
+	if not hum then
+		return
+	end
+	if hum.FloorMaterial ~= Enum.Material.Air then
+		jumpsUsed = 0 -- back on the ground
+	elseif pressed and active.AirJump and not orbit and jumpsUsed < Config.AirJump.Count then
+		jumpsUsed += 1
+		local v = root.AssemblyLinearVelocity
+		root.AssemblyLinearVelocity = Vector3.new(v.X, Config.AirJump.Power, v.Z)
+	end
+end
+
+-- loop
+local nextShot, holding = 0, false
+local function releaseMouse()
+	if holding then
+		holding = false
+		pcall(mouse1release)
+	end
+end
+local function trigger()
+	if
+		not (active.Trigger or orbit)
+		or os.clock() < nextShot
+		or UIS:GetFocusedTextBox()
+		or (isrbxactive and not isrbxactive())
+	then
+		return
+	end
+	local c = alive(LP)
+	local tool = c and c:FindFirstChildOfClass("Tool")
+	if not tool or string.find(string.lower(tool.Name), "knife", 1, true) then
+		return
+	end
+	local m = UIS:GetMouseLocation()
+	local ray = workspace.CurrentCamera:ViewportPointToRay(m.X, m.Y)
+	local hit = cast(ray.Origin, ray.Direction * 2000, { c })
+	local model = hit and hit.Instance:FindFirstAncestorOfClass("Model")
+	local plr = model and Players:GetPlayerFromCharacter(model)
+	if not plr or plr == LP or not alive(plr) or (orbit and plr ~= orbit.plr) then
+		return
+	end
+	nextShot = os.clock() + Config.Trigger.Delay
+	if mouse1press and mouse1release then
+		mouse1press()
+		holding = true
+		task.delay(0.02, releaseMouse)
+	else
+		tool:Activate()
+	end
+end
+
+local unload
+local lastError
+table.insert(
+	conns,
+	RunService.RenderStepped:Connect(function(dt)
+		local good, err = pcall(function()
+			updateBinds()
+			if active.Unload then
+				unload()
+				return
+			end
+			local part = active.Silent and env.dhHooked and findPart() or nil
+			env.dhAim = part and { part = part, point = predicted(part, Config.Silent.Prediction) } or nil
+			for _, plr in Players:GetPlayers() do
+				if plr ~= LP then
+					esp[plr] = esp[plr] or newEsp()
+					drawEsp(plr, esp[plr])
+				end
+			end
+			stepOrbit(math.min(dt, 0.05))
+			trigger()
+			stepAirJump()
+			local _, hum, root = alive(LP)
+			if active.Speed and root and not orbit then
+				root.CFrame += hum.MoveDirection * Config.Speed.Extra * math.min(dt, 0.05)
+			end
+			local shown = locked or part
+			local victim = (orbit and orbit.plr)
+				or (shown and shown.Parent and Players:GetPlayerFromCharacter(shown.Parent))
+			drawHud(victim and victim.DisplayName or "none")
+		end)
+		if not good and err ~= lastError then
+			lastError = err
+			warn("[dh] " .. tostring(err))
+		end
+	end)
+)
+
+unload = function()
+	stopOrbit()
+	env.dhAim = nil
+	releaseMouse()
+	RunService:UnbindFromRenderStep(STEP)
+	for _, c in conns do
+		c:Disconnect()
+	end
+	for _, r in inputRoots do
+		r:Destroy()
+	end
+	gui:Destroy()
+	env.dhUnload = nil
+end
+env.dhUnload = unload
+
+
+local Players, UIS = game:GetService("Players"), game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local LP = Players.LocalPlayer
+local Mouse = LP:GetMouse()
+local env = (getgenv and getgenv()) or shared
+if env.dhUnload then
+	pcall(env.dhUnload)
+end
+
+local conns = {}
+local function make(class, parent, props)
+	local o = Instance.new(class)
+	if o:IsA("GuiObject") then
+		o.BorderSizePixel = 0
+		o.BackgroundTransparency = 1
+	end
+	for k, v in props do
+		o[k] = v
+	end
+	o.Parent = parent
+	return o
+end
+local gui = make(
+	"ScreenGui",
+	(gethui and gethui()) or LP:WaitForChild("PlayerGui"),
+	{ Name = "dh", IgnoreGuiInset = true, ResetOnSpawn = false }
+)
+
+-- input
+local VK = { XButton1 = 0x05, XButton2 = 0x06 }
+local side, inputRoots = {}, {}
+for name, enumName in { XButton1 = "MouseBackButton", XButton2 = "MouseForwardButton" } do
+	local root
+	local good, err = pcall(function()
+		root = Instance.new("InputContext")
+		local action = make("InputAction", root, {})
+		make("InputBinding", action, { KeyCode = Enum.KeyCode[enumName] })
+		root.Parent = LP:WaitForChild("PlayerGui")
+		side[name] = action
+	end)
+	if good then
+		table.insert(inputRoots, root)
+	else
+		if root then
+			root:Destroy()
+		end
+		warn("[dh] " .. name .. " input action failed: " .. tostring(err))
+	end
+	print(
+		"[dh] "
+			.. name
+			.. ": input action "
+			.. (good and "yes" or "no")
+			.. ", iskeypressed "
+			.. (iskeypressed and "yes" or "no")
+	)
+end
+local BUTTONS = {
+	MB1 = Enum.UserInputType.MouseButton1,
+	MB2 = Enum.UserInputType.MouseButton2,
+	MB3 = Enum.UserInputType.MouseButton3,
+}
+local function down(key)
+	if UIS:GetFocusedTextBox() then
+		return false
+	end
+	if BUTTONS[key] then
+		return UIS:IsMouseButtonPressed(BUTTONS[key])
+	end
+	if VK[key] then
+		return (side[key] ~= nil and side[key]:GetState() == true)
+			or (iskeypressed ~= nil and iskeypressed(VK[key]) == true)
+	end
+	local good, code = pcall(function()
+		return Enum.KeyCode[key]
+	end)
+	return good and UIS:IsKeyDown(code)
+end
+local active, was = {}, {}
+for name, b in Config.Binds do
+	active[name] = b.On == true
+end
+local function updateBinds()
+	for name, b in Config.Binds do
+		local now = down(b.Key)
+		if b.Mode == "hold" then
+			active[name] = now
+		elseif now and not was[name] then
+			active[name] = not active[name]
+		end
+		was[name] = now
+	end
+end
+
+-- targeting
+local function alive(plr)
+	local c = plr.Character
+	local hum = c and c:FindFirstChildOfClass("Humanoid")
+	local root = c and c:FindFirstChild("HumanoidRootPart")
+	if hum and root and hum.Health > 0 then
+		return c, hum, root
+	end
+	return nil
+end
+local function cast(from, to, ignore)
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	rp.FilterDescendantsInstances = ignore
+	return workspace:Raycast(from, to, rp)
+end
+local function usable(part, ignoreWall)
+	local c = part and part.Parent
+	local plr = c and Players:GetPlayerFromCharacter(c)
+	if not plr then
+		return nil
+	end
+	local _, hum = alive(plr)
+	if not hum or hum.Health < Config.Aim.MinHealth then
+		return nil
+	end
+	local from = workspace.CurrentCamera.CFrame.Position
+	if not ignoreWall and Config.Aim.WallCheck and cast(from, part.Position - from, { LP.Character, c }) then
+		return nil
+	end
+	return plr
+end
+local function findPart()
+	local cam, mouse = workspace.CurrentCamera, UIS:GetMouseLocation()
+	local best, bestD = nil, Config.Aim.Fov
+	for _, plr in Players:GetPlayers() do
+		local part = plr ~= LP and plr.Character and plr.Character:FindFirstChild(Config.Aim.Part)
+		if not part then
+			continue
+		end
+		local p, onScreen = cam:WorldToViewportPoint(part.Position)
+		local d = (Vector2.new(p.X, p.Y) - mouse).Magnitude
+		if onScreen and d < bestD and usable(part) then
+			best, bestD = part, d
+		end
+	end
+	return best
+end
+local function predicted(part, t)
+	return part.Position + part.AssemblyLinearVelocity * t
+end
+
+-- silent aim (needs hooking)
+env.dhAim = nil
+local hookError
+if not env.dhHooked then
+	if not (hookmetamethod and checkcaller) then
+		hookError = "hookmetamethod/checkcaller missing"
+	else
+		local good, err = pcall(function()
+			local old
+			local function hook(self, key)
+				local a = env.dhAim
+				if a and not checkcaller() and self == Mouse and a.part.Parent then
+					if key == "Hit" then
+						return CFrame.new(a.point)
+					end
+					if key == "Target" then
+						return a.part
+					end
+				end
+				return old(self, key)
+			end
+			old = hookmetamethod(game, "__index", newcclosure and newcclosure(hook) or hook)
+			assert(type(old) == "function", "no original returned")
+		end)
+		env.dhHooked = good
+		if not good then
+			hookError = tostring(err)
+		end
+	end
+end
+if hookError then
+	warn("[dh] silent aim unavailable: " .. hookError)
+end
+
+-- camera aim
+local locked
+local orbit -- { plr, char, angle } while orbiting
+local lockDone = false -- sticky target died: stay off until the key is pressed again
+local leadPart, leadVelocity
+local STEP = "dhCamera"
+RunService:BindToRenderStep(STEP, Enum.RenderPriority.Camera.Value + 1, function(dt)
+	local aim
+	if orbit then
+		aim = orbit.char:FindFirstChild(Config.Aim.Part)
+	else
+		if not active.Camera then
+			locked, lockDone = nil, false
+			return
+		end
+		if lockDone then
+			return
+		end
+		if not Config.Camera.Sticky then
+			locked = findPart()
+		elseif not locked then
+			locked = findPart()
+		elseif not usable(locked, true) then -- died, respawned, left or below MinHealth
+			locked, lockDone = nil, true
+			if Config.Binds.Camera.Mode == "toggle" then
+				active.Camera, lockDone = false, false
+			end
+			return
+		end
+		if locked and usable(locked) then
+			aim = locked
+		end -- waits while they are behind a wall
+	end
+	if not aim then
+		return
+	end
+	local cam, mouse = workspace.CurrentCamera, UIS:GetMouseLocation()
+	local cf = cam.CFrame
+	-- turn so the target ends up under the cursor (screen centre when shift-locked)
+	local from = cam:ViewportPointToRay(mouse.X, mouse.Y).Direction.Unit
+	-- ease the velocity so a sudden strafe change does not yank the aim
+	local velocity = aim.AssemblyLinearVelocity
+	if aim ~= leadPart then
+		leadPart, leadVelocity = aim, velocity
+	else
+		local ease = Config.Camera.PredictionSmoothing
+		leadVelocity = leadVelocity:Lerp(velocity, ease > 0 and 1 - math.exp(-dt / ease) or 1)
+	end
+	local to = (aim.Position + leadVelocity * Config.Camera.Prediction - cf.Position).Unit
+	local axis = from:Cross(to)
+	if axis.Magnitude < 1e-5 then
+		return
+	end
+	local s = orbit and Config.Orbit.Smoothness or Config.Camera.Smoothness
+	local alpha = s > 0 and 1 - math.exp(-dt / s) or 1
+	local turn = CFrame.fromAxisAngle(axis.Unit, math.acos(math.clamp(from:Dot(to), -1, 1)) * alpha)
+	cam.CFrame = CFrame.lookAt(cf.Position, cf.Position + turn:VectorToWorldSpace(cf.LookVector))
+end)
+
+-- ESP
+local E = Config.Esp
+local esp = {}
+local function text(p, color)
+	return make(
+		"TextLabel",
+		p,
+		{
+			Font = Enum.Font.SourceSansBold,
+			TextSize = E.TextSize,
+			TextColor3 = color,
+			TextStrokeTransparency = 0,
+			Size = UDim2.fromOffset(200, 16),
+			AnchorPoint = Vector2.new(0.5, 0),
+		}
+	)
+end
+local function newEsp()
+	local root = make("Folder", gui, {})
+	local box = make("Frame", root, {})
+	make("UIStroke", box, { Color = E.BoxColor, Thickness = 1.5 })
+	local back = make("Frame", root, { BackgroundTransparency = 0, BackgroundColor3 = Color3.new() })
+	return {
+		root = root,
+		box = box,
+		back = back,
+		fill = make("Frame", back, { BackgroundTransparency = 0 }),
+		name = text(root, Color3.new(1, 1, 1)),
+		gun = text(root, E.GunColor),
+	}
+end
+local function drawEsp(plr, e)
+	local c, hum, root = alive(plr)
+	local cam = workspace.CurrentCamera
+	local mid, onScreen, dist
+	if c then
+		mid, onScreen = cam:WorldToViewportPoint(root.Position)
+		dist = (root.Position - cam.CFrame.Position).Magnitude
+	end
+	local show = active.Esp and c ~= nil and onScreen and dist <= E.MaxDistance
+	for _, o in { e.box, e.back, e.name, e.gun } do
+		o.Visible = show
+	end
+	if not show then
+		return
+	end
+	local top = cam:WorldToViewportPoint(root.Position + Vector3.new(0, 3, 0))
+	local bottom = cam:WorldToViewportPoint(root.Position - Vector3.new(0, 3.2, 0))
+	local h = math.abs(bottom.Y - top.Y)
+	local w, y = h * 0.55, top.Y
+	local x = mid.X - w / 2
+	e.box.Visible, e.box.Position, e.box.Size = E.Box, UDim2.fromOffset(x, y), UDim2.fromOffset(w, h)
+	local r = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+	local bw = E.BarWidth
+	e.back.Visible = E.HealthBar
+	if E.BarSide == "Bottom" then
+		e.back.Position, e.back.Size = UDim2.fromOffset(x, y + h + 3), UDim2.fromOffset(w, bw)
+		e.fill.Position, e.fill.Size = UDim2.new(), UDim2.fromScale(r, 1)
+	else
+		e.back.Position = UDim2.fromOffset(E.BarSide == "Left" and x - bw - 4 or x + w + 4, y)
+		e.back.Size = UDim2.fromOffset(bw, h)
+		e.fill.Position, e.fill.Size = UDim2.fromScale(0, 1 - r), UDim2.fromScale(1, r)
+	end
+	e.fill.BackgroundColor3 = E.LowHealth:Lerp(E.FullHealth, r)
+	e.name.Visible = E.Name or E.Distance
+	e.name.Text = (E.Name and plr.DisplayName or "") .. (E.Distance and string.format(" [%d]", dist) or "")
+	e.name.Position = UDim2.fromOffset(mid.X, y - 16)
+	local tool = c:FindFirstChildOfClass("Tool")
+	e.gun.Visible = E.Gun and tool ~= nil
+	if tool then
+		e.gun.Text = string.sub(tool.Name, 1, 1) == "[" and tool.Name or "[" .. tool.Name .. "]"
+	end
+	e.gun.Position = UDim2.fromOffset(mid.X, y + h + (E.BarSide == "Bottom" and bw + 4 or 1))
+end
+table.insert(
+	conns,
+	Players.PlayerRemoving:Connect(function(p)
+		if esp[p] then
+			esp[p].root:Destroy()
+			esp[p] = nil
+		end
+	end)
+)
+
+-- HUD
+local H = Config.Hud
+local hud = make(
+	"TextLabel",
+	gui,
+	{
+		Position = UDim2.new(H.X, 0, 1, -H.BottomOffset),
+		AnchorPoint = Vector2.new(0.5, 1),
+		Size = UDim2.fromOffset(500, 200),
+		Font = Enum.Font.SourceSansBold,
+		TextSize = H.TextSize,
+		RichText = true,
+		TextStrokeTransparency = 0,
+		ZIndex = 2,
+		TextColor3 = Color3.fromHex(H.Color),
+		TextYAlignment = Enum.TextYAlignment.Bottom,
+	}
+)
+if H.Image ~= "" then
+	local good, asset = pcall(function()
+		return getcustomasset(H.Image)
+	end)
+	if good then
+		make(
+			"ImageLabel",
+			gui,
+			{
+				Image = asset,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Size = UDim2.fromOffset(H.ImageWidth, H.ImageHeight),
+				Position = UDim2.new(H.X, H.ImageX, 1, H.ImageY - H.BottomOffset),
+				ScaleType = Enum.ScaleType.Fit,
+			}
+		)
+	else
+		warn("[dh] could not load " .. H.Image .. ": " .. tostring(asset))
+	end
+end
+local function escape(s)
+	return (string.gsub(s, "[<>&]", { ["<"] = "&lt;", [">"] = "&gt;", ["&"] = "&amp;" }))
+end
+local function drawHud(targetName)
+	local values = { target = targetName }
+	for _, n in { "silent", "camera", "trigger", "orbit", "airjump", "speed", "esp" } do
+		local bind = n == "airjump" and "AirJump" or string.upper(string.sub(n, 1, 1)) .. string.sub(n, 2)
+		values[n] = tostring(active[bind] == true)
+	end
+	if not env.dhHooked then
+		values.silent = "WIP"
+	end
+	local lines = {}
+	for i, line in H.Lines do
+		local on = false -- a line turns green when a feature on it is enabled
+		for k in string.gmatch(line, "{(%w+)}") do
+			if values[k] == "true" and k ~= "target" then
+				on = true
+			end
+		end
+		local out = string.gsub(line, "{(%w+)}", function(k)
+			if not values[k] then
+				return nil
+			end
+			if on then
+				return escape(values[k])
+			end
+			return '<font color="' .. H.ValueColor .. '">' .. escape(values[k]) .. "</font>"
+		end)
+		lines[i] = on and '<font color="' .. H.OnColor .. '">' .. out .. "</font>" or out
+	end
+	hud.Text = table.concat(lines, "\n")
+end
+
+-- orbit
+local function stopOrbit()
+	if orbit then
+		local _, hum = alive(LP)
+		if hum then
+			hum.AutoRotate = true
+		end
+	end
+	orbit, active.Orbit = nil, false
+end
+local function stepOrbit(dt)
+	if not active.Orbit then
+		if orbit then
+			stopOrbit()
+		end
+		return
+	end
+	local _, myHum, myRoot = alive(LP)
+	if not myRoot then
+		stopOrbit()
+		return
+	end
+	if not orbit then -- just pressed: take the camlocked player, else the one nearest the cursor
+		local part = (locked and usable(locked, true)) and locked or findPart()
+		local plr = part and Players:GetPlayerFromCharacter(part.Parent)
+		if not plr then
+			stopOrbit()
+			return
+		end
+		orbit = { plr = plr, char = part.Parent, angle = 0 }
+	end
+	local c = orbit.char
+	local hum = c:FindFirstChildOfClass("Humanoid")
+	-- ends on death, respawn or leaving
+	if orbit.plr.Parent ~= Players or orbit.plr.Character ~= c or not hum or hum.Health <= 0 then
+		stopOrbit()
+		return
+	end
+	local root = c:FindFirstChild("HumanoidRootPart")
+	if not root then
+		return
+	end
+	local o = Config.Orbit
+	orbit.angle += dt * o.TurnsPerSecond * 2 * math.pi
+	local pos = root.Position
+		+ Vector3.new(math.cos(orbit.angle) * o.Radius, o.Height, math.sin(orbit.angle) * o.Radius)
+	myHum.AutoRotate = false
+	myRoot.CFrame = CFrame.lookAt(pos, Vector3.new(root.Position.X, pos.Y, root.Position.Z))
+	myRoot.AssemblyLinearVelocity = Vector3.zero
+end
+
+-- air jump
+local jumpsUsed, spaceWasDown = 0, false
+local function stepAirJump()
+	local spaceDown = down("Space")
+	local pressed = spaceDown and not spaceWasDown
+	spaceWasDown = spaceDown
+
+	local _, hum, root = alive(LP)
+	if not hum then
+		return
+	end
+	if hum.FloorMaterial ~= Enum.Material.Air then
+		jumpsUsed = 0 -- back on the ground
+	elseif pressed and active.AirJump and not orbit and jumpsUsed < Config.AirJump.Count then
+		jumpsUsed += 1
+		local v = root.AssemblyLinearVelocity
+		root.AssemblyLinearVelocity = Vector3.new(v.X, Config.AirJump.Power, v.Z)
+	end
+end
+
+-- loop
+local nextShot, holding = 0, false
+local function releaseMouse()
+	if holding then
+		holding = false
+		pcall(mouse1release)
+	end
+end
+local function trigger()
+	if
+		not (active.Trigger or orbit)
+		or os.clock() < nextShot
+		or UIS:GetFocusedTextBox()
+		or (isrbxactive and not isrbxactive())
+	then
+		return
+	end
+	local c = alive(LP)
+	local tool = c and c:FindFirstChildOfClass("Tool")
+	if not tool or string.find(string.lower(tool.Name), "knife", 1, true) then
+		return
+	end
+	local m = UIS:GetMouseLocation()
+	local ray = workspace.CurrentCamera:ViewportPointToRay(m.X, m.Y)
+	local hit = cast(ray.Origin, ray.Direction * 2000, { c })
+	local model = hit and hit.Instance:FindFirstAncestorOfClass("Model")
+	local plr = model and Players:GetPlayerFromCharacter(model)
+	if not plr or plr == LP or not alive(plr) or (orbit and plr ~= orbit.plr) then
+		return
+	end
+	nextShot = os.clock() + Config.Trigger.Delay
+	if mouse1press and mouse1release then
+		mouse1press()
+		holding = true
+		task.delay(0.02, releaseMouse)
+	else
+		tool:Activate()
+	end
+end
+
+local unload
+local lastError
+table.insert(
+	conns,
+	RunService.RenderStepped:Connect(function(dt)
+		local good, err = pcall(function()
+			updateBinds()
+			if active.Unload then
+				unload()
+				return
+			end
+			local part = active.Silent and env.dhHooked and findPart() or nil
+			env.dhAim = part and { part = part, point = predicted(part, Config.Silent.Prediction) } or nil
+			for _, plr in Players:GetPlayers() do
+				if plr ~= LP then
+					esp[plr] = esp[plr] or newEsp()
+					drawEsp(plr, esp[plr])
+				end
+			end
+			stepOrbit(math.min(dt, 0.05))
+			trigger()
+			stepAirJump()
+			local _, hum, root = alive(LP)
+			if active.Speed and root and not orbit then
+				root.CFrame += hum.MoveDirection * Config.Speed.Extra * math.min(dt, 0.05)
+			end
+			local shown = locked or part
+			local victim = (orbit and orbit.plr)
+				or (shown and shown.Parent and Players:GetPlayerFromCharacter(shown.Parent))
+			drawHud(victim and victim.DisplayName or "none")
+		end)
+		if not good and err ~= lastError then
+			lastError = err
+			warn("[dh] " .. tostring(err))
+		end
+	end)
+)
+
+unload = function()
+	stopOrbit()
+	env.dhAim = nil
+	releaseMouse()
+	RunService:UnbindFromRenderStep(STEP)
+	for _, c in conns do
+		c:Disconnect()
+	end
+	for _, r in inputRoots do
+		r:Destroy()
+	end
+	gui:Destroy()
+	env.dhUnload = nil
+end
+env.dhUnload = unload
